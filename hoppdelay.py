@@ -596,8 +596,12 @@ class Broadcast:
         p.set_state(Gst.State.NULL)
 
     def feed(self, t, jpeg):
-        with self.lock:
+        if not self.lock.acquire(blocking=False):  # never stall camera capture during pipeline changes
+            return
+        try:
             pipes = list(self.pipes.values())
+        finally:
+            self.lock.release()
         for p in pipes:
             p.get_by_name("src").emit("push-buffer", Gst.Buffer.new_wrapped(jpeg))
 
