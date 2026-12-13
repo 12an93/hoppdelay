@@ -536,7 +536,7 @@ class Broadcast:
         key = max(1, round(self.cam.fps))  # a keyframe every second: short HLS segments, quick YouTube start
         enc = (f"vah264enc bitrate={kbps} key-int-max={key} rate-control=cbr b-frames=0" if ENCODER.startswith("vah264enc")
                else f"x264enc speed-preset=veryfast tune=zerolatency bitrate={kbps} key-int-max={key}")
-        return (f"appsrc name=src is-live=true do-timestamp=true format=time max-buffers=2 leaky-type=downstream "
+        return (f"appsrc name=src is-live=true do-timestamp=true format=time block=false max-buffers=2 max-bytes=0 max-time=0 leaky-type=downstream "
                 f"caps=image/jpeg,width={self.cam.w},height={self.cam.h},framerate={gst_rate(self.cam.fps)} ! "
                 f"jpegparse ! {DECODER} ! videoconvert ! videoflip method={self.rot} ! videoscale ! videoconvert ! "
                 f"video/x-raw,width={w},height={h},pixel-aspect-ratio=1/1 ! {WATERMARK_GST} ! videoconvert ! "
@@ -547,7 +547,7 @@ class Broadcast:
             shutil.rmtree(HLS_DIR, ignore_errors=True)
             HLS_DIR.mkdir(parents=True)
             return Gst.parse_launch(self.video(2500) + f"hlssink2 location={HLS_DIR}/seg%05d.ts "
-                                    f"playlist-location={HLS_DIR}/live.m3u8 target-duration=1 playlist-length=4 max-files=8")
+                                    f"playlist-location={HLS_DIR}/live.m3u8 target-duration=1 playlist-length=6 max-files=16")
         mic = camera_mic() if state["stream"]["audio"] else None
         audio = (f"alsasrc device={mic} ! queue ! audioconvert ! audioresample" if mic
                  else "audiotestsrc is-live=true wave=silence ! audioconvert ! audioresample")  # YouTube wants a sound track
