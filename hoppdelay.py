@@ -63,6 +63,67 @@ EVENT_PRE_S, EVENT_POST_S, EVENT_GAP_S = 4.0, 2.0, 1.5
 LLM_URL = os.environ.get("HOPPDELAY_LLM_URL", "")
 LLM_MODEL = os.environ.get("HOPPDELAY_LLM_MODEL", "qwen3:8b")
 LLM_KEY = os.environ.get("HOPPDELAY_LLM_KEY", "")
+# Optional DiveFlow integration: authenticated inbound overlay with current diver, dive, DD and score.
+# Set a shared secret (at least 24 characters) in both DiveFlow (DIVEFLOW_HOPPDELAY_TOKEN) and here.
+OVERLAY_TOKEN = os.environ.get("HOPPDELAY_OVERLAY_TOKEN", "")
+# Current competition dive info pushed by DiveFlow; replaced atomically, never persisted.
+dive_info: dict | None = None
+dive_info_lock = threading.Lock()
+
+
+def apply_overlay(body: dict, *, token: str, configured_token: str) -> tuple[dict | None, str | None]:
+    """Validate and apply a DiveFlow competition overlay update.
+
+    Returns (data, None) on success or (None, error_string) on failure.
+    Called from the POST /api/overlay handler and from tests (no GStreamer needed).
+
+    body fields:
+      diver  str | None  – athlete display name (max 150 chars), None to clear
+      dive   str | None  – dive code, e.g. "5231D" (max 16 chars)
+      dd     float | None – degree of difficulty, 0.1–5.5
+      score  float | None – final points (0–160), None while judging
+      rank   int | None  – current ranking, >= 1
+    """
+    # Constant-time token check
+    if not configured_token or not token:
+        return None, "unauthorized"
+    ct = configured_token.encode()
+    tt = token.encode()
+    if len(ct) != len(tt):
+        return None, "unauthorized"
+    diff = 0
+    for a, b in zip(ct, tt):
+        diff |= a ^ b
+    if diff:
+        return None, "unauthorized"
+
+    diver = body.get("diver")
+    dive = body.get("dive")
+    dd = body.get("dd")
+    score = body.get("score")
+    rank = body.get("rank")
+
+    # If diver is None, treat as a clear (all other fields must also be None or absent)
+    if diver is None:
+        return {"diver": None, "dive": None, "dd": None, "score": None, "rank": None}, None
+
+    # Validate required fields when diver is set
+    if not isinstance(diver, str) or len(diver) > 150:
+        return None, "invalid diver"
+    if dive is not None and (not isinstance(dive, str) or len(dive) > 16):
+        return None, "invalid dive"
+    if dd is None or not isinstance(dd, (int, float)) or not (0.1 <= dd <= 5.5):
+        return None, "invalid dd"
+    if score is not None:
+        if not isinstance(score, (int, float)) or score < 0 or score > 160:
+            return None, "invalid score"
+    if rank is not None:
+        if not isinstance(rank, int) or rank < 1:
+            return None, "invalid rank"
+
+    return {"diver": diver, "dive": dive, "dd": float(dd),
+            "score": float(score) if score is not None else None,
+            "rank": rank}, None
 # Optional AI body pose: RTMPose-m (Apache-2.0, OpenMMLab), 17 COCO keypoints, run on the CPU.
 POSE_MODEL = REC / "models" / "rtmpose-m.onnx"
 
@@ -1654,6 +1715,17 @@ class Web(http.server.BaseHTTPRequestHandler):
                 except OSError as e:
                     text = f"Kunde inte nå språkmodellen ({e})."
                 return self.reply(200, json.dumps({"text": text}).encode(), "application/json")
+            if parts == ["api", "overlay"]:
+                token = (self.headers.get("Authorization") or "").removeprefix("Bearer ")
+                data, err = apply_overlay(self.body(), token=token, configured_token=OVERLAY_TOKEN)
+                if err == "unauthorized":
+                    return self.reply(401, b"", "text/plain")
+                if err:
+                    return self.reply(400, b"", "text/plain")
+                global dive_info
+                with dive_info_lock:
+                    dive_info = data
+                return self.reply(204, b"", "text/plain")
             cmd = parts[1] if parts[0] == "api" and len(parts) in (2, 3) else ""
             v = float(parts[2]) if len(parts) == 3 else 0.0
         except (ValueError, IndexError, KeyError, TypeError, AttributeError):
@@ -1905,7 +1977,8 @@ while True:
               "tvrep": bool(tvr), "pose": pose_available(),
               "setup": round(max(0.0, setup_until - now)) if not review else 0,
               "cal": calibration(), "overlay": state.get("overlay"), "guides": state["guides"],
-              "stream": broadcast.info(), "cams": [{"idx": c.idx, "w": c.w, "h": c.h, "rot": rot_of(c.idx), "fps": round(c.measured_fps(now), 1), "nominal": c.fps} for c in cams]}
+              "stream": broadcast.info(), "cams": [{"idx": c.idx, "w": c.w, "h": c.h, "rot": rot_of(c.idx), "fps": round(c.measured_fps(now), 1), "nominal": c.fps} for c in cams],
+              "dive_info": dive_info}
 
     if in_setup and not review:
         text = f"Live – justera kameran   delay startar om {int(setup_until - now) + 1} s   (S = klar)"
