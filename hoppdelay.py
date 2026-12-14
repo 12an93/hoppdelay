@@ -647,8 +647,8 @@ LIVE_PAGE = b"""<!doctype html><html lang="sv"><head><meta charset="utf-8">
 video{width:100%;height:100%;object-fit:contain}#m{position:fixed;top:8px;left:10px}</style></head><body>
 <video id="v" src="/hls/live.m3u8" autoplay muted playsinline controls></video><div id="m"></div>
 <script>const v=document.getElementById('v'),m=document.getElementById('m');
-if(!v.canPlayType('application/vnd.apple.mpegurl')){v.removeAttribute('src');v.hidden=true;m.textContent='Den h\u00e4r webbl\u00e4saren kan inte spela livebilden. Anv\u00e4nd Safari, en telefon eller VLC med '+location.origin+'/hls/live.m3u8';}
-else v.onerror=()=>{m.textContent='V\u00e4ntar p\u00e5 s\u00e4ndningen\u2026';setTimeout(()=>{v.src='/hls/live.m3u8?'+Date.now();v.play().catch(()=>{});},3000);};
+if(!v.canPlayType('application/vnd.apple.mpegurl')){v.removeAttribute('src');v.hidden=true;m.textContent='Den h\\u00e4r webbl\\u00e4saren kan inte spela livebilden. Anv\\u00e4nd Safari, en telefon eller VLC med '+location.origin+'/hls/live.m3u8';}
+else v.onerror=()=>{m.textContent='V\\u00e4ntar p\\u00e5 s\\u00e4ndningen\\u2026';setTimeout(()=>{v.src='/hls/live.m3u8?'+Date.now();v.play().catch(()=>{});},3000);};
 v.onplaying=()=>{m.textContent='';};</script></body></html>"""
 
 
