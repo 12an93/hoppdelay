@@ -596,8 +596,12 @@ class Broadcast:
         p.set_state(Gst.State.NULL)
 
     def feed(self, t, jpeg):
-        with self.lock:
+        if not self.lock.acquire(blocking=False):  # never stall camera capture during pipeline changes
+            return
+        try:
             pipes = list(self.pipes.values())
+        finally:
+            self.lock.release()
         for p in pipes:
             p.get_by_name("src").emit("push-buffer", Gst.Buffer.new_wrapped(jpeg))
 
@@ -643,8 +647,8 @@ LIVE_PAGE = b"""<!doctype html><html lang="sv"><head><meta charset="utf-8">
 video{width:100%;height:100%;object-fit:contain}#m{position:fixed;top:8px;left:10px}</style></head><body>
 <video id="v" src="/hls/live.m3u8" autoplay muted playsinline controls></video><div id="m"></div>
 <script>const v=document.getElementById('v'),m=document.getElementById('m');
-if(!v.canPlayType('application/vnd.apple.mpegurl')){v.removeAttribute('src');v.hidden=true;m.textContent='Den h\u00e4r webbl\u00e4saren kan inte spela livebilden. Anv\u00e4nd Safari, en telefon eller VLC med '+location.origin+'/hls/live.m3u8';}
-else v.onerror=()=>{m.textContent='V\u00e4ntar p\u00e5 s\u00e4ndningen\u2026';setTimeout(()=>{v.src='/hls/live.m3u8?'+Date.now();v.play().catch(()=>{});},3000);};
+if(!v.canPlayType('application/vnd.apple.mpegurl')){v.removeAttribute('src');v.hidden=true;m.textContent='Den h\\u00e4r webbl\\u00e4saren kan inte spela livebilden. Anv\\u00e4nd Safari, en telefon eller VLC med '+location.origin+'/hls/live.m3u8';}
+else v.onerror=()=>{m.textContent='V\\u00e4ntar p\\u00e5 s\\u00e4ndningen\\u2026';setTimeout(()=>{v.src='/hls/live.m3u8?'+Date.now();v.play().catch(()=>{});},3000);};
 v.onplaying=()=>{m.textContent='';};</script></body></html>"""
 
 
@@ -1003,9 +1007,12 @@ def compose(sw, sh, layout, shown, tv_frame, text, cam0_time=None):
     return canvas
 
 
-def scan(kbds):
+def scan(kbds, rejected):
+    # `rejected` persists across calls: non-keyboard devices are added on first probe
+    # so they are never re-opened.  Without this, slow devices (HDMI-audio, WMI
+    # hotkeys) block the main loop for ~400 ms on every 5-second scan.
     for path in evdev.list_devices():
-        if path in kbds:
+        if path in kbds or path in rejected:
             continue
         dev = evdev.InputDevice(path)
         if set(KEYMAP) & set(dev.capabilities().get(E.EV_KEY, [])):
@@ -1013,6 +1020,7 @@ def scan(kbds):
             kbds[path] = dev
         else:
             dev.close()
+            rejected.add(path)
 
 
 def mmss(s):
@@ -1802,7 +1810,7 @@ start = last = time.monotonic()
 setup_until, in_setup = start + SETUP_S, True  # live picture first, to point the camera
 review, paused, behind = False, False, 0.0  # review: rewound/paused, showing `behind` seconds back
 shown_key = None
-kbds, next_scan = {}, 0.0
+kbds, rejected_devs, next_scan = {}, set(), 0.0
 diag_pushes = collections.deque(maxlen=8000)  # (time, capture time of the frame shown, ms to read and push)
 diag_loops = collections.deque(maxlen=20000)  # (time, seconds since the previous round)
 
@@ -1811,7 +1819,7 @@ while True:
     dt, last = now - last, now
     diag_loops.append((now, dt))
     if now >= next_scan:
-        scan(kbds)
+        scan(kbds, rejected_devs)
         next_scan = now + 5
         if screen_size() != screen:  # another screen plugged in
             screen, disp_key = screen_size(), None
