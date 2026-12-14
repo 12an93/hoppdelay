@@ -1007,9 +1007,12 @@ def compose(sw, sh, layout, shown, tv_frame, text, cam0_time=None):
     return canvas
 
 
-def scan(kbds):
+def scan(kbds, rejected):
+    # `rejected` persists across calls: non-keyboard devices are added on first probe
+    # so they are never re-opened.  Without this, slow devices (HDMI-audio, WMI
+    # hotkeys) block the main loop for ~400 ms on every 5-second scan.
     for path in evdev.list_devices():
-        if path in kbds:
+        if path in kbds or path in rejected:
             continue
         dev = evdev.InputDevice(path)
         if set(KEYMAP) & set(dev.capabilities().get(E.EV_KEY, [])):
@@ -1017,6 +1020,7 @@ def scan(kbds):
             kbds[path] = dev
         else:
             dev.close()
+            rejected.add(path)
 
 
 def mmss(s):
@@ -1806,7 +1810,7 @@ start = last = time.monotonic()
 setup_until, in_setup = start + SETUP_S, True  # live picture first, to point the camera
 review, paused, behind = False, False, 0.0  # review: rewound/paused, showing `behind` seconds back
 shown_key = None
-kbds, next_scan = {}, 0.0
+kbds, rejected_devs, next_scan = {}, set(), 0.0
 diag_pushes = collections.deque(maxlen=8000)  # (time, capture time of the frame shown, ms to read and push)
 diag_loops = collections.deque(maxlen=20000)  # (time, seconds since the previous round)
 
@@ -1815,7 +1819,7 @@ while True:
     dt, last = now - last, now
     diag_loops.append((now, dt))
     if now >= next_scan:
-        scan(kbds)
+        scan(kbds, rejected_devs)
         next_scan = now + 5
         if screen_size() != screen:  # another screen plugged in
             screen, disp_key = screen_size(), None
