@@ -1847,6 +1847,7 @@ class Web(http.server.BaseHTTPRequestHandler):
                 global dive_info
                 with dive_info_lock:
                     dive_info = data
+                status["dive_info"] = data  # immediate read-back without waiting for main loop
                 return self.reply(204, b"", "text/plain")
             cmd = parts[1] if parts[0] == "api" and len(parts) in (2, 3) else ""
             v = float(parts[2]) if len(parts) == 3 else 0.0
