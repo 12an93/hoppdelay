@@ -47,7 +47,8 @@ for _required in ("apply_overlay", "Web"):
         raise ImportError(f"{_required} not found in hoppdelay.py")
 
 # Global names required for the ordering guard (extracted from module level).
-_WANT_GLOBALS = {"_overlay_write_lock", "_overlay_last_seq", "_overlay_session_id"}
+_WANT_GLOBALS = {"_overlay_write_lock", "_overlay_last_seq", "_overlay_session_id",
+                  "_overlay_prev_session_ids"}
 _global_assigns = {}
 for node in _tree.body:
     if isinstance(node, ast.Assign):
@@ -81,6 +82,7 @@ def _build_ns(token: str) -> dict:
         "_overlay_write_lock": threading.Lock(),
         "_overlay_last_seq": 0,
         "_overlay_session_id": "",
+        "_overlay_prev_session_ids": set(),
         "status": {},
     }
     for name in ("put_text", "should_show_status_text",
@@ -154,6 +156,7 @@ class OverlayOrderingHTTPTests(unittest.TestCase):
         self._ns["status"] = {}
         self._ns["_overlay_last_seq"] = 0
         self._ns["_overlay_session_id"] = ""
+        self._ns["_overlay_prev_session_ids"] = set()
 
     # --- helpers ---
 
@@ -437,6 +440,99 @@ class OverlayOrderingHTTPTests(unittest.TestCase):
                               "Stale SET at seq=1 must not un-clear the overlay after CLEAR at seq=2")
         finally:
             srv.shutdown()
+
+    # ===========================================================================
+    # 9. Session-reversion protection (regression tests for the superseded-session fix)
+    # ===========================================================================
+
+    def test_delayed_old_session_does_not_overwrite_new_session(self):
+        """
+        REGRESSION TEST (session-reversion bug fix):
+
+        Scenario: Session A reaches seq=10 showing Alice. DiveFlow restarts
+        (new session B) and shows Bob at seq=1. A delayed packet from the dead
+        Session A arrives with seq=5 — it must be dropped, not applied.
+
+        Without the fix: session_id == SESSION_A != SESSION_B triggered the
+        'new session' branch, reset last_seq=0, and applied seq=5 (Alice over Bob).
+        With the fix: SESSION_A is in _overlay_prev_session_ids → silent drop.
+        """
+        # Session A establishes seq=10
+        self._post({**_ALICE, "seq": 10, "session_id": _SESSION_A})
+        self.assertEqual(self._diver(), "Alice Lindqvist")
+        self.assertEqual(self._ns["_overlay_last_seq"], 10)
+
+        # DiveFlow restart: Session B takes over at seq=1
+        self._post({**_BOB, "seq": 1, "session_id": _SESSION_B})
+        self.assertEqual(self._diver(), "Bob Eriksson")
+        self.assertEqual(self._ns["_overlay_last_seq"], 1)
+        self.assertIn(_SESSION_A, self._ns["_overlay_prev_session_ids"],
+                      "Session A must be in superseded set after Session B takes over")
+
+        # Delayed packet from the dead Session A (seq=5 — higher than B's seq=1, but OLD session)
+        code = self._post({**_ALICE, "seq": 5, "session_id": _SESSION_A})
+        self.assertEqual(code, 204, "Stale old-session packet must return 204 (idempotent)")
+        self.assertEqual(self._diver(), "Bob Eriksson",
+                         "Dead Session A must not overwrite live Session B state")
+        self.assertEqual(self._ns["_overlay_last_seq"], 1,
+                         "last_seq must remain at Session B's seq=1")
+        self.assertEqual(self._ns["_overlay_session_id"], _SESSION_B,
+                         "session_id must remain Session B")
+
+    def test_flip_flop_between_sessions_prevented(self):
+        """
+        REGRESSION TEST (session-reversion bug fix):
+
+        Without the fix, alternating delayed packets from Session A and B would
+        flip-flop: each change in session_id would reset last_seq and apply the
+        stale payload.  The fix prevents any session in _overlay_prev_session_ids
+        from ever being re-admitted.
+        """
+        # Session B is current at seq=5
+        self._post({**_BOB, "seq": 5, "session_id": _SESSION_B})
+        self.assertEqual(self._diver(), "Bob Eriksson")
+        # (No prior session was set in this test, so SESSION_A is not superseded yet)
+        # Advance to demonstrate the scenario: B supersedes A
+        self._ns["_overlay_prev_session_ids"].add(_SESSION_A)  # simulate A was superseded
+
+        # Delayed old Session A packet with seq=1 arrives
+        code = self._post({**_ALICE, "seq": 1, "session_id": _SESSION_A})
+        self.assertEqual(code, 204)
+        self.assertEqual(self._diver(), "Bob Eriksson",
+                         "Dead Session A must not flip-flop back over Session B")
+
+    def test_third_session_after_restart_works(self):
+        """
+        After two restarts (A → B → C), Session C's events are accepted.
+        Both A and B are in _overlay_prev_session_ids and their delayed
+        packets are dropped.
+        """
+        _SESSION_C = "cccccccc-cccc-cccc-cccc-cccccccccccc"
+        _CAROL = {**_ALICE, "diver": "Carol Johansson"}
+
+        # Session A
+        self._post({**_ALICE, "seq": 5, "session_id": _SESSION_A})
+        # Session B restart
+        self._post({**_BOB, "seq": 1, "session_id": _SESSION_B})
+        # Session C restart
+        self._post({**_CAROL, "seq": 1, "session_id": _SESSION_C})
+
+        self.assertEqual(self._diver(), "Carol Johansson")
+        self.assertIn(_SESSION_A, self._ns["_overlay_prev_session_ids"])
+        self.assertIn(_SESSION_B, self._ns["_overlay_prev_session_ids"])
+        self.assertEqual(self._ns["_overlay_session_id"], _SESSION_C)
+
+        # Delayed packets from A and B are both dropped
+        self._post({**_ALICE, "seq": 10, "session_id": _SESSION_A})
+        self.assertEqual(self._diver(), "Carol Johansson", "Session A must be dropped")
+
+        self._post({**_BOB, "seq": 10, "session_id": _SESSION_B})
+        self.assertEqual(self._diver(), "Carol Johansson", "Session B must be dropped")
+
+        # Session C continues advancing normally
+        self._post({**_CAROL, "seq": 2, "session_id": _SESSION_C})
+        self.assertEqual(self._diver(), "Carol Johansson")
+        self.assertEqual(self._ns["_overlay_last_seq"], 2)
 
 
 if __name__ == "__main__":

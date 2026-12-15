@@ -84,13 +84,22 @@ dive_info_lock = threading.Lock()
 #   POST /api/overlay body.  When present, HoppDelay enforces monotonic ordering:
 #     • seq ≤ _overlay_last_seq  → stale event, silently dropped (returns 204 so
 #       DiveFlow retries are idempotent and safe).
-#     • session_id present and differs from _overlay_session_id → DiveFlow session
-#       restarted (or new module instance); _overlay_last_seq is reset to 0 so the
-#       new DiveFlow instance's events are accepted from seq=1 onwards.
+#     • session_id present and differs from _overlay_session_id:
+#       - If session_id is in _overlay_prev_session_ids (a superseded old session):
+#         treat as stale (delayed packet from a dead session) → drop silently (204).
+#       - Otherwise (genuinely new session, e.g. DiveFlow restart / configure()):
+#         mark current session as superseded, reset _overlay_last_seq to 0, and
+#         accept events from seq=1.
 #   When seq/session_id are absent the guard is bypassed (backward compat).
+#
+#   SECURITY NOTE: without this superseded-session set, a delayed packet from an
+#   old session could arrive AFTER a new session was established, trigger the
+#   "new session detected" branch, reset last_seq to 0, and overwrite the current
+#   overlay with stale data.  The set prevents this session-reversion attack.
 _overlay_write_lock = threading.Lock()
-_overlay_last_seq: int = 0        # protected by _overlay_write_lock
-_overlay_session_id: str = ""     # protected by _overlay_write_lock
+_overlay_last_seq: int = 0                  # protected by _overlay_write_lock
+_overlay_session_id: str = ""               # protected by _overlay_write_lock
+_overlay_prev_session_ids: set[str] = set() # superseded sessions (protected by _overlay_write_lock)
 
 
 def apply_overlay(body: dict, *, token: str, configured_token: str) -> tuple[dict | None, str | None]:
@@ -1881,16 +1890,23 @@ class Web(http.server.BaseHTTPRequestHandler):
                         return self.reply(400, b"", "text/plain")
                     # --- Delivery ordering guard (opt-in) ---
                     # seq/session_id are additive; absence means unguarded (backward compat).
-                    global _overlay_last_seq, _overlay_session_id
+                    global _overlay_last_seq, _overlay_session_id, _overlay_prev_session_ids
                     seq = body.get("seq")
                     session_id = body.get("session_id")
                     if seq is not None:
                         if not isinstance(seq, int) or seq <= 0:
                             return self.reply(400, b"", "text/plain")
-                        # Session restart: DiveFlow module reloaded or reconfigured.
-                        if session_id and isinstance(session_id, str) and session_id != _overlay_session_id:
-                            _overlay_last_seq = 0
-                            _overlay_session_id = session_id
+                        if session_id and isinstance(session_id, str):
+                            if session_id in _overlay_prev_session_ids:
+                                # Delayed packet from a superseded (old) session.
+                                # Drop silently — this is NOT a DiveFlow restart.
+                                return self.reply(204, b"", "text/plain")
+                            if session_id != _overlay_session_id:
+                                # Genuinely new session (DiveFlow restart / configure()).
+                                # Mark current session as superseded before switching.
+                                _overlay_prev_session_ids.add(_overlay_session_id)
+                                _overlay_last_seq = 0
+                                _overlay_session_id = session_id
                         # Stale event: already seen a higher seq for this session.
                         # Return 204 so retries are idempotent and DiveFlow doesn't log errors.
                         if seq <= _overlay_last_seq:
