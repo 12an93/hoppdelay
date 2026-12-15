@@ -70,6 +70,14 @@ OVERLAY_TOKEN = os.environ.get("HOPPDELAY_OVERLAY_TOKEN", "")
 # Current competition dive info pushed by DiveFlow; replaced atomically, never persisted.
 dive_info: dict | None = None
 dive_info_lock = threading.Lock()
+# Serialises the apply_overlay → dive_info assignment in do_POST so that
+# concurrent requests from multiple HTTP connections cannot interleave.
+# For a single keep-alive connection (the typical DiveFlow case) this lock
+# is a no-op in practice, but it eliminates the stale-write race where
+# Thread A's late lock-acquisition could overwrite a concurrent CLEAR from
+# Thread B.  Event ordering is first-to-acquire-the-lock wins; there is no
+# sequence counter — reordering at the network layer is not defended against.
+_overlay_write_lock = threading.Lock()
 
 
 def apply_overlay(body: dict, *, token: str, configured_token: str) -> tuple[dict | None, str | None]:
@@ -88,6 +96,17 @@ def apply_overlay(body: dict, *, token: str, configured_token: str) -> tuple[dic
       height       float | None – dive board height in metres, (0, 30]
       judge_scores list | None  – exactly 3 floats, each 0–10
       color        str | None   – text colour as #rrggbb hex (default: #ffffff)
+
+    Event ordering contract:
+      This function is a pure validator/transformer — it has no ordering state.
+      The caller (do_POST) is responsible for serialising concurrent writes via
+      _overlay_write_lock.  For a single keep-alive connection (the typical
+      DiveFlow case) HTTP/1.1 guarantees request order at the application layer
+      and the race does not arise.  For concurrent connections or reordered
+      network delivery there is no sequence counter; the overlay reflects the
+      LAST write to acquire dive_info_lock, not necessarily the last one sent.
+      TODO: add a DiveFlow-side sequence number to the payload if strictly
+      monotonic ordering is required across concurrent connections.
     """
     # Constant-time token check (hmac.compare_digest handles length differences
     # without short-circuiting, preventing both prefix attacks and length-timing leaks)
@@ -1834,14 +1853,15 @@ class Web(http.server.BaseHTTPRequestHandler):
                 auth = self.headers.get("Authorization", "")
                 token = auth.removeprefix("Bearer ").strip()
                 body = self.body()
-                data, err = apply_overlay(body, token=token, configured_token=OVERLAY_TOKEN)
-                if err == "unauthorized":
-                    return self.reply(401, b"", "text/plain")
-                if err:
-                    return self.reply(400, b"", "text/plain")
-                global dive_info
-                with dive_info_lock:
-                    dive_info = data
+                with _overlay_write_lock:
+                    data, err = apply_overlay(body, token=token, configured_token=OVERLAY_TOKEN)
+                    if err == "unauthorized":
+                        return self.reply(401, b"", "text/plain")
+                    if err:
+                        return self.reply(400, b"", "text/plain")
+                    global dive_info
+                    with dive_info_lock:
+                        dive_info = data
                 return self.reply(204, b"", "text/plain")
             cmd = parts[1] if parts[0] == "api" and len(parts) in (2, 3) else ""
             v = float(parts[2]) if len(parts) == 3 else 0.0

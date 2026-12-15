@@ -98,6 +98,7 @@ def _make_web_ns(token: str) -> dict:
         "OVERLAY_TOKEN": token,
         "dive_info": None,
         "dive_info_lock": threading.Lock(),
+        "_overlay_write_lock": threading.Lock(),
         "status": {},
     }
 
