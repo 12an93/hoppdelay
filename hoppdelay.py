@@ -738,7 +738,7 @@ class Broadcast:
                 "addrs": self.addrs}
 
 
-LIVE_PAGE = b"""<!doctype html><html lang="sv"><head><meta charset="utf-8">
+LIVE_PAGE = rb"""<!doctype html><html lang="sv"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Hoppdelay live</title>
 <style>html,body{margin:0;height:100%;background:#000;color:#aaa;font:15px -apple-system,sans-serif}
 video{width:100%;height:100%;object-fit:contain}#m{position:fixed;top:8px;left:10px}</style></head><body>
