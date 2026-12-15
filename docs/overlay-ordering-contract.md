@@ -79,11 +79,16 @@ The existing `POST /api/overlay` payload is extended with two **optional** field
 ```
 if seq is present:
     if seq <= 0 or not integer: return 400
-    if session_id present and session_id != _overlay_session_id:
-        _overlay_last_seq = 0          # session restart detected
-        _overlay_session_id = session_id
+    if session_id present:
+        if session_id in _overlay_prev_session_ids:
+            return 204            # superseded old session — silent drop (issue #3 fix)
+        if session_id != _overlay_session_id:
+            if _overlay_session_id != "":
+                _overlay_prev_session_ids.add(_overlay_session_id)  # mark current as superseded
+            _overlay_last_seq = 0
+            _overlay_session_id = session_id
     if seq <= _overlay_last_seq:
-        return 204                     # stale event, idempotent success
+        return 204                # stale event, idempotent success
     _overlay_last_seq = seq
 # proceed to apply state
 ```
@@ -94,6 +99,36 @@ if seq is present:
 - Auth is validated *before* the seq guard so a 401 (wrong token) can never be
   confused with a stale drop.
 - `seq=0` and negative seq are rejected with **400** (guard misuse).
+- `_overlay_prev_session_ids` (issue #3 fix): tracks all session_ids that this
+  receiver instance has previously processed.  Any packet arriving with a
+  `session_id` in that set is from a superseded session and is silently dropped,
+  preventing session-reversion when a delayed old-session packet arrives after
+  DiveFlow has already restarted to a new session.
+
+**Explicit surviving gap — unseen old sessions (cannot be closed in-process):**
+
+`_overlay_prev_session_ids` only contains sessions this receiver has *observed*
+during its current lifetime.  If HoppDelay restarts:
+
+- `_overlay_prev_session_ids` is empty.
+- The first packet from any `session_id` — including one from an old, stale DiveFlow
+  session — is treated as a new session and accepted.
+
+This gap **cannot be closed without persistent session storage** (e.g. writing
+observed session_ids to disk) or external timestamps.
+
+**Explicit contract:** The ordering guard provides the following guarantees only:
+
+| Scenario | Protected? |
+|----------|-----------|
+| Stale seq within the current session | ✅ Yes |
+| Out-of-order delivery within the current session (concurrent inversion) | ✅ Yes |
+| Delayed packet from a **previously observed** session (DiveFlow restarted, old packet in flight) | ✅ Yes (issue #3 fix) |
+| Delayed packet from a session **never seen** by this receiver instance | ❌ No (accepted as "new session") |
+| Any session arriving as the **first packet after receiver restart** | ❌ No (no prior history) |
+| Unsequenced (legacy) writes interleaving with guarded writes | ❌ No (guard bypassed entirely) |
+
+Do not claim the guard protects the rows marked ❌.
 
 ### DiveFlow module semantics (`hoppdelay-overlay.js`)
 
@@ -124,12 +159,21 @@ push(payload):
 
 | Component | Branch | Commit | Tests | Status |
 |-----------|--------|--------|-------|--------|
-| HoppDelay seq guard | `finn/overlay-ordering-seq` | local | 17 new HTTP integration tests (147/147 total) | ✅ green, **not pushed** |
-| DiveFlow seq injection | `finn/overlay-ordering-seq` (DiveFlow) | local | 14 new ordering tests (118/118 total) | ✅ green, **not pushed** |
+| HoppDelay seq guard + issue #3 fix | `finn/overlay-ordering-seq` | local | 17 original + 6 audit = 153/153 | ✅ green, **not pushed** |
+| DiveFlow seq injection | `finn/overlay-ordering-seq` (DiveFlow) | ee387bb | 14 new ordering tests (118/118 total) | ✅ green, **not pushed** |
 | Existing HoppDelay tests | — | — | 130 tests | ✅ unaffected |
 | Existing DiveFlow tests | — | — | 92 baseline tests | ✅ unaffected |
 
 **No production changes have been made.** All changes are on local feature branches.
+
+**Issue #3 status:** Fixed on HoppDelay `finn/overlay-ordering-seq` by adding
+`_overlay_prev_session_ids` (session-reversion guard).  The DiveFlow JS simulated
+guard in `ee387bb` already implemented the same fix for its test fixture; the
+Python receiver was missing it.  Evidence: `test_3_session_reversion_delayed_known_old_session`
+was RED before the fix, GREEN after.
+
+**NOT READY to merge** — explicit surviving gap (unseen old sessions after receiver
+restart) must be accepted as a known limitation.  See contract table above.
 
 ---
 
@@ -172,14 +216,27 @@ occur. **Recommendation:** await `push()` per event, do not retry by calling
    `session_id`; the most-recently-configured instance's events would reset the
    server counter. Acceptable because only one DiveFlow instance should push overlay
    at a time.
+4. **Delayed packet from a session the receiver has NEVER seen** (unseen old session):
+   `_overlay_prev_session_ids` only tracks sessions observed in the current receiver
+   lifetime.  A packet from a session_id not in that set is accepted as a "new session".
+   This is irresolvable in-process.  Mitigated by LAN reliability; not safe to claim
+   as protected.
+5. **Any session's first packet after receiver restart**: `_overlay_prev_session_ids`
+   is empty after restart.  The first packet from any session_id — current or stale —
+   is treated as a new session.  Contract: guard validity is scoped to a single receiver
+   process lifetime.
+6. **Unsequenced (legacy) writes** bypass the guard entirely and cannot be coordinated
+   with guarded writes.  Mixed-client ordering (some clients with seq, some without) is
+   UNDEFINED.
 
 ---
 
 ## Test File Index
 
 | File | Side | Tests | What is verified |
-|------|------|-------|-----------------|
+|------|------|-------|-----------------| 
 | `hoppdelay/tests/test_overlay_ordering_http.py` | HoppDelay | 17 | seq guard: forward, stale, duplicate, session reset, auth, malformed seq, full lifecycle, concurrent inversion |
-| `diveflow/test/hoppdelay-overlay-ordering.test.js` | DiveFlow | 14 | seq injection, increment, session_id stability, configure() reset, buildPayload() exclusion, end-to-end with simulated guard |
+| `hoppdelay/tests/test_ordering_seq_audit.py` | HoppDelay | 6 | Audit: unseen-old-session gap (documented), receiver-restart acceptance, session-reversion fix (issue #3), legacy write interleave |
+| `diveflow/test/hoppdelay-overlay-ordering.test.js` | DiveFlow | 14 | seq injection, increment, session_id stability, configure() reset, buildPayload() exclusion, end-to-end with simulated guard (ee387bb) |
 | `hoppdelay/tests/test_lock_ordering_independent.py` | HoppDelay | 3 | Documents that the lock alone does NOT prevent delivery inversion (motivates this contract) |
 | `hoppdelay/tests/test_event_ordering.py` | HoppDelay | 7 | Sequential lifecycle (SET→phase2→CLEAR→SET) over real HTTP |

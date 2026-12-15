@@ -96,6 +96,18 @@ dive_info_lock = threading.Lock()
 #   old session could arrive AFTER a new session was established, trigger the
 #   "new session detected" branch, reset last_seq to 0, and overwrite the current
 #   overlay with stale data.  The set prevents this session-reversion attack.
+#
+# Surviving gap — receiver restart with unseen old sessions:
+#   _overlay_prev_session_ids is in-memory and does not survive a process
+#   restart.  If a delayed packet from a session the CURRENT receiver instance
+#   has NEVER seen arrives, the receiver cannot distinguish it from a legitimate
+#   new-session first packet.  This gap CANNOT be closed without persistent
+#   session storage or external timestamps.
+#
+#   Explicit contract: the ordering guard only holds within a single receiver
+#   lifetime.  After a receiver restart, the first packet from any session_id
+#   (including a stale old one) is accepted.  Callers must not rely on the guard
+#   surviving a process restart.
 _overlay_write_lock = threading.Lock()
 _overlay_last_seq: int = 0                  # protected by _overlay_write_lock
 _overlay_session_id: str = ""               # protected by _overlay_write_lock
@@ -1888,7 +1900,7 @@ class Web(http.server.BaseHTTPRequestHandler):
                         return self.reply(401, b"", "text/plain")
                     if err:
                         return self.reply(400, b"", "text/plain")
-                    # --- Delivery ordering guard (opt-in) ---
+                    # --- Delivery ordering guard (opt-in, issue #3 fix) ---
                     # seq/session_id are additive; absence means unguarded (backward compat).
                     global _overlay_last_seq, _overlay_session_id, _overlay_prev_session_ids
                     seq = body.get("seq")
@@ -1904,7 +1916,9 @@ class Web(http.server.BaseHTTPRequestHandler):
                             if session_id != _overlay_session_id:
                                 # Genuinely new session (DiveFlow restart / configure()).
                                 # Mark current session as superseded before switching.
-                                _overlay_prev_session_ids.add(_overlay_session_id)
+                                # Guard against adding the initial empty string to the set.
+                                if _overlay_session_id:
+                                    _overlay_prev_session_ids.add(_overlay_session_id)
                                 _overlay_last_seq = 0
                                 _overlay_session_id = session_id
                         # Stale event: already seen a higher seq for this session.
@@ -1912,7 +1926,7 @@ class Web(http.server.BaseHTTPRequestHandler):
                         if seq <= _overlay_last_seq:
                             return self.reply(204, b"", "text/plain")
                         _overlay_last_seq = seq
-                    # ----------------------------------------
+                    # -------------------------------------------------------
                     global dive_info
                     with dive_info_lock:
                         dive_info = data
