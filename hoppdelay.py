@@ -71,6 +71,8 @@ dive_info: dict | None = None
 dive_info_lock = threading.Lock()
 
 
+import re as _re
+
 def apply_overlay(body: dict, *, token: str, configured_token: str) -> tuple[dict | None, str | None]:
     """Validate and apply a DiveFlow competition overlay update.
 
@@ -78,11 +80,15 @@ def apply_overlay(body: dict, *, token: str, configured_token: str) -> tuple[dic
     Called from the POST /api/overlay handler and from tests (no GStreamer needed).
 
     body fields:
-      diver  str | None  – athlete display name (max 150 chars), None to clear
-      dive   str | None  – dive code, e.g. "5231D" (max 16 chars)
-      dd     float | None – degree of difficulty, 0.1–5.5
-      score  float | None – final points (0–160), None while judging
-      rank   int | None  – current ranking, >= 1
+      diver        str | None   – athlete display name (max 150 chars), None to clear
+      dive         str | None   – dive code, e.g. "5231D" (max 16 chars)
+      dd           float | None – degree of difficulty, 0.1–5.5
+      score        float | None – final points (0–160), None while judging
+      rank         int | None   – current ranking, >= 1
+      club         str | None   – club/team name (max 100 chars)
+      height       float | None – dive board height in metres, (0, 30]
+      judge_scores list | None  – exactly 3 floats, each 0–10
+      color        str | None   – text colour as #rrggbb hex (default: #ffffff)
     """
     # Constant-time token check
     if not configured_token or not token:
@@ -102,10 +108,15 @@ def apply_overlay(body: dict, *, token: str, configured_token: str) -> tuple[dic
     dd = body.get("dd")
     score = body.get("score")
     rank = body.get("rank")
+    club = body.get("club")
+    height = body.get("height")
+    judge_scores = body.get("judge_scores")
+    color = body.get("color")
 
-    # If diver is None, treat as a clear (all other fields must also be None or absent)
+    # If diver is None, treat as a clear (all other fields are ignored)
     if diver is None:
-        return {"diver": None, "dive": None, "dd": None, "score": None, "rank": None}, None
+        return {"diver": None, "dive": None, "dd": None, "score": None, "rank": None,
+                "club": None, "height": None, "judge_scores": None, "color": None}, None
 
     # Validate required fields when diver is set
     if not isinstance(diver, str) or len(diver) > 150:
@@ -121,9 +132,34 @@ def apply_overlay(body: dict, *, token: str, configured_token: str) -> tuple[dic
         if not isinstance(rank, int) or rank < 1:
             return None, "invalid rank"
 
+    # Validate optional extended fields
+    if club is not None:
+        if not isinstance(club, str) or len(club) > 100:
+            return None, "invalid club"
+    if height is not None:
+        if not isinstance(height, (int, float)) or not (0 < height <= 30):
+            return None, "invalid height"
+    if judge_scores is not None:
+        if not isinstance(judge_scores, list) or len(judge_scores) != 3:
+            return None, "invalid judge_scores"
+        for js in judge_scores:
+            if not isinstance(js, (int, float)) or not (0 <= js <= 10):
+                return None, "invalid judge_scores"
+    if color is not None:
+        _HEX = set('0123456789abcdefABCDEF')
+        if not isinstance(color, str) or len(color) != 7 or color[0] != '#' or not all(c in _HEX for c in color[1:]):
+            return None, "invalid color"
+        color = color.lower()
+    else:
+        color = "#ffffff"  # default: white
+
     return {"diver": diver, "dive": dive, "dd": float(dd),
             "score": float(score) if score is not None else None,
-            "rank": rank}, None
+            "rank": rank,
+            "club": club,
+            "height": float(height) if height is not None else None,
+            "judge_scores": [float(s) for s in judge_scores] if judge_scores is not None else None,
+            "color": color}, None
 # Optional AI body pose: RTMPose-m (Apache-2.0, OpenMMLab), 17 COCO keypoints, run on the CPU.
 POSE_MODEL = REC / "models" / "rtmpose-m.onnx"
 
@@ -1004,11 +1040,12 @@ def watermark(img):
     cv2.addWeighted(mark, 0.3, roi, 0.7, 0, dst=roi)
 
 
-def put_text(canvas, text, x, y, size):
+def put_text(canvas, text, x, y, size, fg=(255, 255, 255)):
     # OpenCV's font is ASCII only: å, ä, ö and ° are drawn as a, a, o, o with the dots/ring added on top.
+    # fg: foreground colour as a BGR tuple; default is white.
     plain = text.translate(str.maketrans("åäöÅÄÖ°–", "aaoAAO -"))
     font = cv2.FONT_HERSHEY_SIMPLEX
-    for color, thick in (((0, 0, 0), 5), ((255, 255, 255), 2)):
+    for color, thick in (((0, 0, 0), 5), (fg, 2)):
         cv2.putText(canvas, plain, (x, y), font, size, color, thick, cv2.LINE_AA)
         for i, ch in enumerate(text):
             if ch not in "åäöÅÄÖ°":
@@ -1025,6 +1062,68 @@ def put_text(canvas, text, x, y, size):
             else:
                 for dx in (cw // 3, cw * 2 // 3):
                     cv2.circle(canvas, (x0 + dx, top), r, color, -1 if thick == 2 else thick, cv2.LINE_AA)
+
+
+def draw_competition_overlay(canvas, info):
+    """Draw the DiveFlow scoreboard overlay onto the canvas.
+
+    info: dict as returned by apply_overlay(), or None to skip.
+    Respects the two-phase scoreboard:
+      Phase 1 (judge_scores=None, score=None): name, club, dive code, DD, height
+      Phase 2 (score is set):                  + judge scores, total, rank
+    Text is drawn top-left in the configured color (#ffffff by default).
+    No side effects when info is None or info["diver"] is None.
+    """
+    if not info or info.get("diver") is None:
+        return
+
+    sh, sw = canvas.shape[:2]
+
+    # Parse hex color → BGR tuple
+    hex_color = (info.get("color") or "#ffffff").lower()
+    try:
+        r = int(hex_color[1:3], 16)
+        g = int(hex_color[3:5], 16)
+        b = int(hex_color[5:7], 16)
+        fg = (b, g, r)  # OpenCV uses BGR
+    except (ValueError, IndexError):
+        fg = (255, 255, 255)
+
+    size = sh / 1200  # consistent with existing put_text usage
+    lh = int(sh / 22)   # line height: same ratio as compose() uses
+    x = 16
+    y = lh
+
+    # Row 1: diver name (slightly larger)
+    put_text(canvas, info.get("diver") or "", x, y, size * 1.4, fg)
+    y += int(lh * 1.5)
+
+    # Row 2: club (optional)
+    if info.get("club"):
+        put_text(canvas, info["club"], x, y, size, fg)
+        y += lh
+
+    # Row 3: dive code / DD / height
+    parts = []
+    if info.get("dive"):
+        parts.append(str(info["dive"]))
+    if info.get("dd") is not None:
+        parts.append(f"DD {info['dd']:.1f}")
+    if info.get("height") is not None:
+        parts.append(f"{info['height']:.1f} m")
+    if parts:
+        put_text(canvas, "  ".join(parts), x, y, size, fg)
+        y += lh
+
+    # Phase 2: judge scores + total + rank
+    judge_scores = info.get("judge_scores")
+    score = info.get("score")
+    if judge_scores is not None and score is not None:
+        scores_str = "  ".join(f"{s:.1f}" for s in judge_scores)
+        put_text(canvas, f"{scores_str}  =  {score:.2f}", x, y, size, fg)
+        y += lh
+        if info.get("rank"):
+            put_text(canvas, f"#{info['rank']}", x, y, size * 1.2, fg)
 
 
 def decode_for(cam, jpeg, rot, box_w):
@@ -1058,6 +1157,9 @@ def compose(sw, sh, layout, shown, tv_frame, text, cam0_time=None):
             put(1, *shown[1], sw * 2 // 3 - 16, sh * 2 // 3 - 16, sw // 3, sh // 3, border=True)
     if geo and cam0_time is not None:
         draw_overlays(canvas, geo, cam0_time)
+    with dive_info_lock:
+        _di = dive_info
+    draw_competition_overlay(canvas, _di)
     if tv_frame:
         cam, jpeg = tv_frame
         img, _ = decode_for(cam, jpeg, rot_of(cam.idx), sw // 3)
@@ -1716,8 +1818,10 @@ class Web(http.server.BaseHTTPRequestHandler):
                     text = f"Kunde inte nå språkmodellen ({e})."
                 return self.reply(200, json.dumps({"text": text}).encode(), "application/json")
             if parts == ["api", "overlay"]:
-                token = (self.headers.get("Authorization") or "").removeprefix("Bearer ")
-                data, err = apply_overlay(self.body(), token=token, configured_token=OVERLAY_TOKEN)
+                auth = self.headers.get("Authorization", "")
+                token = auth.removeprefix("Bearer ").strip()
+                body = self.body()
+                data, err = apply_overlay(body, token=token, configured_token=OVERLAY_TOKEN)
                 if err == "unauthorized":
                     return self.reply(401, b"", "text/plain")
                 if err:
