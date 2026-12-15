@@ -117,5 +117,72 @@ class OverlayValidationTests(unittest.TestCase):
         self._bad({"diver": "Anna", "dive": "5231D"})
 
 
+class OverlayTokenSecurityTests(unittest.TestCase):
+    """
+    Token comparison must reject prefix, extension, and wrong-length tokens.
+
+    The XOR-loop implementation alone is insufficient:
+      zip(long_token, short_prefix) stops early → diff=0 → false acceptance.
+    The len() guard prevents that but leaks token length via timing.
+    hmac.compare_digest() fixes both issues atomically.
+
+    These tests document the correctness requirements; timing safety is a code
+    property verified by review (not feasible to assert deterministically).
+    """
+
+    _TOKEN = "correct-token-for-security-tests-77"
+    _BODY = {"diver": "Anna", "dive": "5231D", "dd": 3.2, "score": None, "rank": None}
+
+    def test_prefix_token_is_rejected(self):
+        """
+        A token that is a prefix of the valid token must be rejected.
+
+        The XOR loop alone would ACCEPT this: zip() stops at the shorter
+        string so diff remains 0.  Correct implementations must reject it.
+
+        RED if apply_overlay uses bare zip() without a len guard or
+        hmac.compare_digest.
+        """
+        import hmac as _hmac
+        prefix = self._TOKEN[:len(self._TOKEN) // 2]
+        # Prove the XOR-loop-alone vulnerability exists:
+        ct = self._TOKEN.encode()
+        tt = prefix.encode()
+        diff = 0
+        for a, b in zip(ct, tt):
+            diff |= a ^ b
+        self.assertEqual(
+            diff, 0,
+            "XOR loop alone would accept a prefix token — "
+            "confirms hmac.compare_digest is required"
+        )
+        # apply_overlay must still reject it
+        data, err = apply_overlay(self._BODY, token=prefix, configured_token=self._TOKEN)
+        self.assertIsNone(data)
+        self.assertEqual(err, "unauthorized",
+                         "apply_overlay must reject a prefix token "
+                         "(XOR loop alone silently accepts it)")
+
+    def test_extension_token_is_rejected(self):
+        """A token that has the valid token as a prefix must be rejected."""
+        extended = self._TOKEN + "extra-bytes"
+        data, err = apply_overlay(self._BODY, token=extended, configured_token=self._TOKEN)
+        self.assertIsNone(data)
+        self.assertEqual(err, "unauthorized")
+
+    def test_same_length_wrong_token_rejected(self):
+        """A same-length but wrong token must be rejected."""
+        wrong = "X" * len(self._TOKEN)
+        data, err = apply_overlay(self._BODY, token=wrong, configured_token=self._TOKEN)
+        self.assertIsNone(data)
+        self.assertEqual(err, "unauthorized")
+
+    def test_valid_token_accepted(self):
+        """Sanity: the correct token must still work after any security fix."""
+        data, err = apply_overlay(self._BODY, token=self._TOKEN, configured_token=self._TOKEN)
+        self.assertIsNone(err)
+        self.assertIsNotNone(data)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -430,5 +430,75 @@ class WebGetStateTests(_WebTestCase):
         self.assertIsInstance(data, dict)
 
 
+# ---------------------------------------------------------------------------
+# 6. Status rebind race: main loop replaces the status dict each frame
+# ---------------------------------------------------------------------------
+
+class WebStatusRebindRaceTests(_WebTestCase):
+    """
+    Race condition: `status["dive_info"] = data` in do_POST is volatile.
+
+    The main event loop does `status = {<new frame dict>}` on every frame,
+    which REBINDS the global name `status` to a fresh dict.  Any mutation
+    do_POST made to the OLD status dict is lost.  GET /api/state must return
+    the posted dive_info even after such a rebind.
+
+    Before fix: `status = {}` after rebind → GET returns {} → assertIsNotNone
+                fails (no dive_info key).
+    After fix:  GET reads `dive_info` directly under `dive_info_lock` and
+                merges the snapshot into the response — survives any rebind.
+    """
+
+    _BASE = {"diver": "Race Test Diver", "dive": "5231D", "dd": 3.2,
+             "score": None, "rank": None}
+
+    def test_get_state_reflects_dive_info_after_main_loop_status_rebind(self):
+        """
+        POST sets dive_info.  Simulating a main-loop frame rebind (status = {})
+        must NOT erase dive_info from GET /api/state.
+
+        RED (before fix): GET returns {} after rebind → fails.
+        GREEN (after fix): GET reads dive_info under lock → still returns it.
+        """
+        code, _ = _post(self._overlay_url, self._BASE, token=_TEST_TOKEN)
+        self.assertEqual(code, 204)
+
+        # Simulate main loop replacing status entirely (new frame, fresh dict,
+        # no dive_info key — exactly what happens between frames in production).
+        self._ns["status"] = {}
+
+        state = _get_state(self._state_url)
+        di = state.get("dive_info")
+        self.assertIsNotNone(
+            di,
+            "GET /api/state must return dive_info even after the main loop "
+            "replaces the status dict (fix: GET reads dive_info under "
+            "dive_info_lock, not from the volatile status['dive_info'] key)"
+        )
+        self.assertEqual(di.get("diver"), "Race Test Diver")
+
+    def test_get_state_after_clear_post_and_rebind(self):
+        """
+        Clear POST leaves dive_info={diver:None,...}.  After main-loop rebind
+        GET must still return the cleared dict (not silently drop dive_info).
+        """
+        # Set a diver
+        _post(self._overlay_url, self._BASE, token=_TEST_TOKEN)
+        # Clear
+        _post(self._overlay_url,
+              {"diver": None, "dive": None, "dd": None,
+               "score": None, "rank": None},
+              token=_TEST_TOKEN)
+
+        # Simulate main-loop frame
+        self._ns["status"] = {}
+
+        state = _get_state(self._state_url)
+        di = state.get("dive_info")
+        # dive_info dict should be present (cleared, not absent)
+        self.assertIsNotNone(di)
+        self.assertIsNone(di.get("diver"))
+
+
 if __name__ == "__main__":
     unittest.main()
