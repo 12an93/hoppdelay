@@ -77,9 +77,20 @@ dive_info_lock = threading.Lock()
 # Thread A's late lock-acquisition could overwrite a concurrent CLEAR from
 # Thread B.  Write order is last-to-acquire-the-lock wins (last-write-wins),
 # NOT event delivery ordering: lock acquisition depends on OS thread scheduling
-# after accept() and does not reflect DiveFlow send order.  No sequence counter
-# — scheduling-induced or network-level delivery inversion is not defended against.
+# after accept() and does not reflect DiveFlow send order.
+#
+# Delivery ordering contract (opt-in, additive — both sides must negotiate):
+#   DiveFlow may include "seq" (int ≥ 1) and "session_id" (UUID string) in the
+#   POST /api/overlay body.  When present, HoppDelay enforces monotonic ordering:
+#     • seq ≤ _overlay_last_seq  → stale event, silently dropped (returns 204 so
+#       DiveFlow retries are idempotent and safe).
+#     • session_id present and differs from _overlay_session_id → DiveFlow session
+#       restarted (or new module instance); _overlay_last_seq is reset to 0 so the
+#       new DiveFlow instance's events are accepted from seq=1 onwards.
+#   When seq/session_id are absent the guard is bypassed (backward compat).
 _overlay_write_lock = threading.Lock()
+_overlay_last_seq: int = 0        # protected by _overlay_write_lock
+_overlay_session_id: str = ""     # protected by _overlay_write_lock
 
 
 def apply_overlay(body: dict, *, token: str, configured_token: str) -> tuple[dict | None, str | None]:
@@ -98,6 +109,11 @@ def apply_overlay(body: dict, *, token: str, configured_token: str) -> tuple[dic
       height       float | None – dive board height in metres, (0, 30]
       judge_scores list | None  – exactly 3 floats, each 0–10
       color        str | None   – text colour as #rrggbb hex (default: #ffffff)
+      seq          int | None   – monotonic delivery counter (opt-in ordering guard).
+                                  Absent → backward-compat (no ordering enforcement).
+      session_id   str | None   – UUID identifying the DiveFlow module instance.
+                                  When seq is present and session_id changes, the
+                                  seq counter resets (DiveFlow restart detected).
 
     Write serialization contract (not delivery ordering):
       This function is a pure validator/transformer — it has no ordering state.
@@ -1863,6 +1879,24 @@ class Web(http.server.BaseHTTPRequestHandler):
                         return self.reply(401, b"", "text/plain")
                     if err:
                         return self.reply(400, b"", "text/plain")
+                    # --- Delivery ordering guard (opt-in) ---
+                    # seq/session_id are additive; absence means unguarded (backward compat).
+                    global _overlay_last_seq, _overlay_session_id
+                    seq = body.get("seq")
+                    session_id = body.get("session_id")
+                    if seq is not None:
+                        if not isinstance(seq, int) or seq <= 0:
+                            return self.reply(400, b"", "text/plain")
+                        # Session restart: DiveFlow module reloaded or reconfigured.
+                        if session_id and isinstance(session_id, str) and session_id != _overlay_session_id:
+                            _overlay_last_seq = 0
+                            _overlay_session_id = session_id
+                        # Stale event: already seen a higher seq for this session.
+                        # Return 204 so retries are idempotent and DiveFlow doesn't log errors.
+                        if seq <= _overlay_last_seq:
+                            return self.reply(204, b"", "text/plain")
+                        _overlay_last_seq = seq
+                    # ----------------------------------------
                     global dive_info
                     with dive_info_lock:
                         dive_info = data
