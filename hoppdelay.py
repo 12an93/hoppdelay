@@ -14,6 +14,7 @@
 #   S                   live picture to adjust the camera / done (also the first 60 s after start)
 import bisect
 import collections
+import hmac
 import http.server
 import json
 import os
@@ -71,8 +72,6 @@ dive_info: dict | None = None
 dive_info_lock = threading.Lock()
 
 
-import re as _re
-
 def apply_overlay(body: dict, *, token: str, configured_token: str) -> tuple[dict | None, str | None]:
     """Validate and apply a DiveFlow competition overlay update.
 
@@ -90,17 +89,11 @@ def apply_overlay(body: dict, *, token: str, configured_token: str) -> tuple[dic
       judge_scores list | None  – exactly 3 floats, each 0–10
       color        str | None   – text colour as #rrggbb hex (default: #ffffff)
     """
-    # Constant-time token check
+    # Constant-time token check (hmac.compare_digest handles length differences
+    # without short-circuiting, preventing both prefix attacks and length-timing leaks)
     if not configured_token or not token:
         return None, "unauthorized"
-    ct = configured_token.encode()
-    tt = token.encode()
-    if len(ct) != len(tt):
-        return None, "unauthorized"
-    diff = 0
-    for a, b in zip(ct, tt):
-        diff |= a ^ b
-    if diff:
+    if not hmac.compare_digest(configured_token.encode(), token.encode()):
         return None, "unauthorized"
 
     diver = body.get("diver")
@@ -1703,7 +1696,9 @@ class Web(http.server.BaseHTTPRequestHandler):
         q = {k: v[0] for k, v in parse_qs(url.query).items()}
         try:
             if parts == ["api", "state"]:
-                return self.reply(200, json.dumps(status).encode(), "application/json")
+                with dive_info_lock:
+                    _di = dive_info
+                return self.reply(200, json.dumps({**status, "dive_info": _di}).encode(), "application/json")
             if parts == ["api", "diag"]:
                 return self.reply(200, json.dumps(diagnostics(), indent=1).encode(), "application/json")
             if parts == ["api", "events"]:
@@ -1847,7 +1842,6 @@ class Web(http.server.BaseHTTPRequestHandler):
                 global dive_info
                 with dive_info_lock:
                     dive_info = data
-                status["dive_info"] = data  # immediate read-back without waiting for main loop
                 return self.reply(204, b"", "text/plain")
             cmd = parts[1] if parts[0] == "api" and len(parts) in (2, 3) else ""
             v = float(parts[2]) if len(parts) == 3 else 0.0
@@ -2095,13 +2089,15 @@ while True:
         dur = tvr["t1"] - tvr["t0"]
         tv_hit = tvr["cam"].at(tvr["t0"] + ((now - tvr["start"]) * tvr["speed"]) % dur)
     tv = hits[main][0]
+    with dive_info_lock:
+        _di = dive_info
     status = {"delay": state["delay"], "review": review, "paused": paused, "behind": back, "span": span, "tv": tv,
               "layout": layout, "zone": state["zone"], "autosave": state["autosave"], "llm": bool(LLM_URL),
               "tvrep": bool(tvr), "pose": pose_available(),
               "setup": round(max(0.0, setup_until - now)) if not review else 0,
               "cal": calibration(), "overlay": state.get("overlay"), "guides": state["guides"],
               "stream": broadcast.info(), "cams": [{"idx": c.idx, "w": c.w, "h": c.h, "rot": rot_of(c.idx), "fps": round(c.measured_fps(now), 1), "nominal": c.fps} for c in cams],
-              "dive_info": dive_info}
+              "dive_info": _di}
 
     if in_setup and not review:
         text = f"Live – justera kameran   delay startar om {int(setup_until - now) + 1} s   (S = klar)"

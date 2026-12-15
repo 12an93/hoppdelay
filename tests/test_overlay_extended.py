@@ -18,7 +18,7 @@ _node = next(
 if _node is None:
     raise ImportError("apply_overlay() saknas i hoppdelay.py")
 
-_ns: dict = {}
+_ns: dict = {"hmac": __import__("hmac")}
 exec(
     compile(ast.Module(body=[_node], type_ignores=[]), str(source), "exec"),
     _ns,

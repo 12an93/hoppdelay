@@ -29,7 +29,7 @@ if _node is None:
         "apply_overlay() not found in hoppdelay.py – implement it before running tests"
     )
 
-_ns: dict = {}
+_ns: dict = {"hmac": __import__("hmac")}
 exec(
     compile(ast.Module(body=[_node], type_ignores=[]), str(source), "exec"),
     _ns,

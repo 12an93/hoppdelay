@@ -21,10 +21,9 @@ Limitations (documented, not hidden)
   * No GStreamer, no camera, no broadcast pipeline — not tested here.
   * compose() is not called; draw_competition_overlay() is tested directly
     in test_render.py.
-  * GET /api/state returns `status` (the main-loop snapshot); without the main
-    loop, `status` is `{}`.  The fix verified by WebPostStateCouplingTests is
-    that the POST handler updates status["dive_info"] directly so a GET
-    immediately after a POST returns the new value.
+  * GET /api/state returns a snapshot: {**status, "dive_info": locked_snapshot}.
+    Without the main loop, status={}, but dive_info is always read fresh under
+    dive_info_lock so POST→GET roundtrips are consistent without the main loop.
 
 Run with:
   /root/.hermes/tools/python-3.14.9+20261021-linux-x64/bin/python3 \\
@@ -82,6 +81,7 @@ def _make_web_ns(token: str) -> dict:
     before needing their specific globals (cam_of, broadcast, detector, …).
     """
     import re  # used by Web.do_POST for stream/clip routes (not our paths, but imported)
+    import hmac  # used by apply_overlay for constant-time token comparison
 
     ns: dict = {
         "__builtins__": __builtins__,
@@ -89,6 +89,7 @@ def _make_web_ns(token: str) -> dict:
         "http": http,  # for http.server.BaseHTTPRequestHandler base class
         "json": json,
         "re": re,
+        "hmac": hmac,
         "threading": threading,
         "urlsplit": urlsplit,
         "unquote": unquote,
@@ -304,26 +305,23 @@ class WebPostDiveInfoUpdateTests(_WebTestCase):
 
 
 # ---------------------------------------------------------------------------
-# 4. POST → GET /api/state round-trip (main-loop-coupling gap test)
+# 4. POST → GET /api/state round-trip (read-after-write consistency)
 #
-#    GET /api/state returns `status`, a dict built by the main video loop.
-#    Without the main loop running, `status = {}`.
-#
-#    BUG (before fix): a valid POST updates `dive_info` but GET /api/state still
-#    returns {} — `status["dive_info"]` raises KeyError.
-#
-#    FIX expected in hoppdelay.py:  after `dive_info = data` in do_POST,
-#    also do `status["dive_info"] = data` so GET reflects the change without
-#    waiting for the next main-loop iteration.
+#    GET /api/state must return the posted dive_info immediately after a POST.
+#    Fix: Web.do_GET reads dive_info under dive_info_lock and merges the
+#    snapshot into the response — no reliance on the main-loop-built status
+#    dict, which is replaced on every frame and would lose volatile mutations.
 # ---------------------------------------------------------------------------
 
 class WebPostStateCouplingTests(_WebTestCase):
     """
     These tests verify that GET /api/state reflects a just-posted dive_info.
-    They route through the REAL Web.do_GET which returns json.dumps(status).
+    They route through the REAL Web.do_GET.
 
-    The first test documents the bug (passes only after the fix).
-    The remaining tests verify correct status behavior post-fix.
+    Fix verified here: GET /api/state reads dive_info under dive_info_lock and
+    merges it into the response (json.dumps({**status, "dive_info": _di})).
+    This is lock-consistent, survives main-loop status rebinds, and removes
+    the need for the volatile status["dive_info"] = data mutation in do_POST.
     """
 
     _BASE = {"diver": "Lina Bergström", "dive": "6245D", "dd": 3.4, "score": None, "rank": None}
@@ -340,8 +338,8 @@ class WebPostStateCouplingTests(_WebTestCase):
         After a valid POST the REAL GET /api/state endpoint must return
         dive_info with the posted diver.
 
-        FAILS before fix: status = {} → state.get("dive_info") is None.
-        PASSES after fix: Post handler writes status["dive_info"] = data.
+        GET reads dive_info under dive_info_lock and merges into the response,
+        so the value is always fresh regardless of main-loop status rebinds.
         """
         code, _ = _post(self._overlay_url, self._BASE, token=_TEST_TOKEN)
         self.assertEqual(code, 204)

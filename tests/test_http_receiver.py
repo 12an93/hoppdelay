@@ -1,8 +1,14 @@
 """
 HTTP receiver integration tests for HoppDelay /api/overlay endpoint.
 
-Tests the full HTTP transport layer:
-  - POST /api/overlay → 204 / 401 / 400
+Scope: apply_overlay() and draw_competition_overlay() extracted via AST; a
+hand-rolled _Handler that re-implements the /api/overlay and /api/state routes.
+This does NOT exercise the production Web.do_POST routing path, the outer
+except (ValueError, ...) at ~line 1853, or routing order. Use test_web_handler.py
+for real-Web-class routing coverage.
+
+What is covered:
+  - POST /api/overlay → 204 / 401 / 400 (via _Handler reimplementation)
   - GET /api/state    → {"dive_info": ...}
   - POST → state → draw_competition_overlay() render pipeline
 
@@ -42,7 +48,7 @@ for _fn in ("apply_overlay", "draw_competition_overlay", "put_text"):
     if _fn not in _nodes:
         raise ImportError(f"{_fn}() not found in hoppdelay.py – implement it before running tests")
 
-_ns: dict = {"cv2": cv2, "np": np}
+_ns: dict = {"cv2": cv2, "np": np, "hmac": __import__("hmac")}
 for _name in ("put_text", "should_show_status_text", "draw_competition_overlay", "apply_overlay"):
     if _name not in _nodes:
         continue
