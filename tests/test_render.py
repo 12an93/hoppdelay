@@ -20,20 +20,35 @@ import numpy as np
 SOURCE = pathlib.Path(__file__).resolve().parents[1] / "hoppdelay.py"
 _tree = ast.parse(SOURCE.read_text())
 
-_WANT = {"draw_competition_overlay", "put_text"}
+_WANT = {"draw_competition_overlay", "put_text", "should_show_status_text"}
 _extracted = {
     n.name: n
     for n in _tree.body
     if isinstance(n, ast.FunctionDef) and n.name in _WANT
 }
 
-for fn in _WANT:
+for fn in ("draw_competition_overlay", "put_text"):
     if fn not in _extracted:
         raise ImportError(
             f"{fn}() saknas i hoppdelay.py – implementera den innan tester körs"
         )
 
 _ns: dict = {"cv2": cv2, "np": np}
+# Extract should_show_status_text if present (may be absent before implementation → RED)
+_sst_node = _extracted.get("should_show_status_text")
+if _sst_node is not None:
+    exec(
+        compile(
+            ast.Module(body=[_sst_node], type_ignores=[]),
+            str(SOURCE),
+            "exec",
+        ),
+        _ns,
+    )
+    should_show_status_text = _ns["should_show_status_text"]
+else:
+    should_show_status_text = None  # will cause AttributeError in tests → RED
+
 for name in ("put_text", "draw_competition_overlay"):
     exec(
         compile(
@@ -225,6 +240,62 @@ class RenderMissingDataTests(unittest.TestCase):
         info = {**DIVE_INFO_BASIC, "judge_scores": None, "score": None}
         draw_competition_overlay(canvas, info)
         self.assertGreater(np.count_nonzero(canvas), 50)
+
+
+class StatusTextSuppressionTests(unittest.TestCase):
+    """should_show_status_text(di) — styr om status-text ska ritas i compose().
+
+    När tävlingsoverlayen är aktiv (di har en hoppare) ritar draw_competition_overlay()
+    text vid x=16, y=int(sh/22).  Den befintliga put_text(..., text, 16, int(sh/22), ...)
+    i compose() skriver på exakt samma position och förstör hopparnamnets läsbarhet.
+    should_show_status_text() returnerar False när overlay är aktiv → compose() hoppar
+    över den kolliderande put_text-anropet.
+    """
+
+    def _sst(self, di):
+        """Call should_show_status_text, skip gracefully if not yet implemented."""
+        if should_show_status_text is None:
+            self.fail(
+                "should_show_status_text() finns inte i hoppdelay.py — RED: implementera den"
+            )
+        return should_show_status_text(di)
+
+    # --- Overlay ACTIVE → status text ska INTE ritas ---
+
+    def test_active_diver_suppresses_status_text(self):
+        """di med diver-sträng → returnera False (overlay aktiv, text döljs)."""
+        di = {**DIVE_INFO_BASIC}  # diver="Anna Svensson"
+        self.assertFalse(self._sst(di),
+                         "should_show_status_text ska returnera False när diver är satt")
+
+    def test_active_diver_phase2_suppresses_status_text(self):
+        """Fas 2 (scored dive) med diver satt → returnera False."""
+        self.assertFalse(self._sst(DIVE_INFO_WITH_SCORES))
+
+    def test_active_diver_minimal_dict_suppresses(self):
+        """Minimalt dict med diver-sträng → False."""
+        self.assertFalse(self._sst({"diver": "X"}))
+
+    # --- Overlay INACTIVE → status text ska ritas ---
+
+    def test_none_allows_status_text(self):
+        """di=None → returnera True (ingen overlay, status-text tillåten)."""
+        self.assertTrue(self._sst(None),
+                        "should_show_status_text ska returnera True när di är None")
+
+    def test_clear_dict_allows_status_text(self):
+        """diver=None i dict (clear) → returnera True."""
+        self.assertTrue(self._sst({"diver": None, "dive": None, "dd": None,
+                                   "score": None, "rank": None, "club": None,
+                                   "height": None, "judge_scores": None, "color": None}))
+
+    def test_empty_diver_string_allows_status_text(self):
+        """Tomt diver-namn → returnera True (overlay inaktiv)."""
+        self.assertTrue(self._sst({"diver": ""}))
+
+    def test_empty_dict_allows_status_text(self):
+        """Tomt dict (inget diver-fält) → returnera True."""
+        self.assertTrue(self._sst({}))
 
 
 if __name__ == "__main__":

@@ -1040,6 +1040,23 @@ def watermark(img):
     cv2.addWeighted(mark, 0.3, roi, 0.7, 0, dst=roi)
 
 
+def should_show_status_text(di):
+    """Return True if the status-text line in compose() should be rendered.
+
+    When the competition overlay is active (di is a dict with a non-empty diver
+    name), draw_competition_overlay() already draws at x=16, y=int(sh/22) —
+    exactly the same position as compose()'s put_text(canvas, text, 16,
+    int(sh/22), ...).  Drawing both at the same position garbles the diver-name
+    display.  Returning False here tells compose() to skip the conflicting call.
+
+    Returns False  when di is a non-empty dict AND di["diver"] is a non-empty string.
+    Returns True   in all other cases (no overlay, cleared overlay, missing key).
+    """
+    if not di:          # None or empty dict
+        return True
+    return not bool(di.get("diver"))
+
+
 def put_text(canvas, text, x, y, size, fg=(255, 255, 255)):
     # OpenCV's font is ASCII only: å, ä, ö and ° are drawn as a, a, o, o with the dots/ring added on top.
     # fg: foreground colour as a BGR tuple; default is white.
@@ -1165,7 +1182,8 @@ def compose(sw, sh, layout, shown, tv_frame, text, cam0_time=None):
         img, _ = decode_for(cam, jpeg, rot_of(cam.idx), sw // 3)
         paste(canvas, img, 16, sh * 2 // 3 - 16, sw // 3, sh // 3, True)
         put_text(canvas, "Repris", 24, sh * 2 // 3, sh / 1000)
-    put_text(canvas, text, 16, int(sh / 22), sh / 1200)
+    if should_show_status_text(_di):
+        put_text(canvas, text, 16, int(sh / 22), sh / 1200)
     watermark(canvas)
     return canvas
 
