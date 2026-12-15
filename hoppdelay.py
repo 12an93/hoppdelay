@@ -75,8 +75,10 @@ dive_info_lock = threading.Lock()
 # For a single keep-alive connection (the typical DiveFlow case) this lock
 # is a no-op in practice, but it eliminates the stale-write race where
 # Thread A's late lock-acquisition could overwrite a concurrent CLEAR from
-# Thread B.  Event ordering is first-to-acquire-the-lock wins; there is no
-# sequence counter — reordering at the network layer is not defended against.
+# Thread B.  Write order is last-to-acquire-the-lock wins (last-write-wins),
+# NOT event delivery ordering: lock acquisition depends on OS thread scheduling
+# after accept() and does not reflect DiveFlow send order.  No sequence counter
+# — scheduling-induced or network-level delivery inversion is not defended against.
 _overlay_write_lock = threading.Lock()
 
 
@@ -97,16 +99,18 @@ def apply_overlay(body: dict, *, token: str, configured_token: str) -> tuple[dic
       judge_scores list | None  – exactly 3 floats, each 0–10
       color        str | None   – text colour as #rrggbb hex (default: #ffffff)
 
-    Event ordering contract:
+    Write serialization contract (not delivery ordering):
       This function is a pure validator/transformer — it has no ordering state.
       The caller (do_POST) is responsible for serialising concurrent writes via
       _overlay_write_lock.  For a single keep-alive connection (the typical
       DiveFlow case) HTTP/1.1 guarantees request order at the application layer
-      and the race does not arise.  For concurrent connections or reordered
-      network delivery there is no sequence counter; the overlay reflects the
-      LAST write to acquire dive_info_lock, not necessarily the last one sent.
+      and the race does not arise.  For concurrent connections, write order is
+      last-to-acquire-the-lock wins (last-write-wins); lock acquisition order
+      reflects OS thread scheduling after accept(), NOT DiveFlow send order.
+      The overlay reflects the LAST write to acquire dive_info_lock, not
+      necessarily the last one sent.
       TODO: add a DiveFlow-side sequence number to the payload if strictly
-      monotonic ordering is required across concurrent connections.
+      monotonic delivery ordering is required across concurrent connections.
     """
     # Constant-time token check (hmac.compare_digest handles length differences
     # without short-circuiting, preventing both prefix attacks and length-timing leaks)

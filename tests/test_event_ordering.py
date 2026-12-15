@@ -304,10 +304,12 @@ class WebOverlaySequenceTests(unittest.TestCase):
     per helper call) — the concurrent race documented in
     OverlayWriteSerializationTests does not arise in this scenario.
 
-    Event ordering contract note: for a single keep-alive connection, HTTP/1.1
+    Write serialization note: for a single keep-alive connection, HTTP/1.1
     guarantees request serialisation.  The overlay reflects the LAST write; it
-    has no stale-event guard.  Reordered delivery (e.g. from two simultaneous
-    connections) is not tested here — see OverlayWriteSerializationTests.
+    has no delivery-order guard.  For concurrent connections, lock acquisition
+    order depends on OS thread scheduling after accept() and does not equal
+    DiveFlow send order — see OverlayWriteSerializationTests and
+    test_lock_ordering_independent.py for the remaining limitations.
     """
 
     @classmethod
