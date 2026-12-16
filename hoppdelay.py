@@ -77,9 +77,41 @@ dive_info_lock = threading.Lock()
 # Thread A's late lock-acquisition could overwrite a concurrent CLEAR from
 # Thread B.  Write order is last-to-acquire-the-lock wins (last-write-wins),
 # NOT event delivery ordering: lock acquisition depends on OS thread scheduling
-# after accept() and does not reflect DiveFlow send order.  No sequence counter
-# — scheduling-induced or network-level delivery inversion is not defended against.
+# after accept() and does not reflect DiveFlow send order.
+#
+# Delivery ordering contract (opt-in, additive — both sides must negotiate):
+#   DiveFlow may include "seq" (int ≥ 1) and "session_id" (UUID string) in the
+#   POST /api/overlay body.  When present, HoppDelay enforces monotonic ordering:
+#     • seq ≤ _overlay_last_seq  → stale event, silently dropped (returns 204 so
+#       DiveFlow retries are idempotent and safe).
+#     • session_id present and differs from _overlay_session_id:
+#       - If session_id is in _overlay_prev_session_ids (a superseded old session):
+#         treat as stale (delayed packet from a dead session) → drop silently (204).
+#       - Otherwise (genuinely new session, e.g. DiveFlow restart / configure()):
+#         mark current session as superseded, reset _overlay_last_seq to 0, and
+#         accept events from seq=1.
+#   When seq/session_id are absent the guard is bypassed (backward compat).
+#
+#   SECURITY NOTE: without this superseded-session set, a delayed packet from an
+#   old session could arrive AFTER a new session was established, trigger the
+#   "new session detected" branch, reset last_seq to 0, and overwrite the current
+#   overlay with stale data.  The set prevents this session-reversion attack.
+#
+# Surviving gap — receiver restart with unseen old sessions:
+#   _overlay_prev_session_ids is in-memory and does not survive a process
+#   restart.  If a delayed packet from a session the CURRENT receiver instance
+#   has NEVER seen arrives, the receiver cannot distinguish it from a legitimate
+#   new-session first packet.  This gap CANNOT be closed without persistent
+#   session storage or external timestamps.
+#
+#   Explicit contract: the ordering guard only holds within a single receiver
+#   lifetime.  After a receiver restart, the first packet from any session_id
+#   (including a stale old one) is accepted.  Callers must not rely on the guard
+#   surviving a process restart.
 _overlay_write_lock = threading.Lock()
+_overlay_last_seq: int = 0                  # protected by _overlay_write_lock
+_overlay_session_id: str = ""               # protected by _overlay_write_lock
+_overlay_prev_session_ids: set[str] = set() # superseded sessions (protected by _overlay_write_lock)
 
 
 def apply_overlay(body: dict, *, token: str, configured_token: str) -> tuple[dict | None, str | None]:
@@ -98,6 +130,11 @@ def apply_overlay(body: dict, *, token: str, configured_token: str) -> tuple[dic
       height       float | None – dive board height in metres, (0, 30]
       judge_scores list | None  – exactly 3 floats, each 0–10
       color        str | None   – text colour as #rrggbb hex (default: #ffffff)
+      seq          int | None   – monotonic delivery counter (opt-in ordering guard).
+                                  Absent → backward-compat (no ordering enforcement).
+      session_id   str | None   – UUID identifying the DiveFlow module instance.
+                                  When seq is present and session_id changes, the
+                                  seq counter resets (DiveFlow restart detected).
 
     Write serialization contract (not delivery ordering):
       This function is a pure validator/transformer — it has no ordering state.
@@ -153,7 +190,7 @@ def apply_overlay(body: dict, *, token: str, configured_token: str) -> tuple[dic
         if not isinstance(club, str) or len(club) > 100:
             return None, "invalid club"
     if height is not None:
-        if not isinstance(height, (int, float)) or not (0 < height <= 30):
+        if isinstance(height, bool) or not isinstance(height, (int, float)) or not (0 <= height <= 30):
             return None, "invalid height"
     if judge_scores is not None:
         if not isinstance(judge_scores, list) or len(judge_scores) != 3:
@@ -1867,6 +1904,33 @@ class Web(http.server.BaseHTTPRequestHandler):
                         return self.reply(401, b"", "text/plain")
                     if err:
                         return self.reply(400, b"", "text/plain")
+                    # --- Delivery ordering guard (opt-in, issue #3 fix) ---
+                    # seq/session_id are additive; absence means unguarded (backward compat).
+                    global _overlay_last_seq, _overlay_session_id, _overlay_prev_session_ids
+                    seq = body.get("seq")
+                    session_id = body.get("session_id")
+                    if seq is not None:
+                        if not isinstance(seq, int) or seq <= 0:
+                            return self.reply(400, b"", "text/plain")
+                        if session_id and isinstance(session_id, str):
+                            if session_id in _overlay_prev_session_ids:
+                                # Delayed packet from a superseded (old) session.
+                                # Drop silently — this is NOT a DiveFlow restart.
+                                return self.reply(204, b"", "text/plain")
+                            if session_id != _overlay_session_id:
+                                # Genuinely new session (DiveFlow restart / configure()).
+                                # Mark current session as superseded before switching.
+                                # Guard against adding the initial empty string to the set.
+                                if _overlay_session_id:
+                                    _overlay_prev_session_ids.add(_overlay_session_id)
+                                _overlay_last_seq = 0
+                                _overlay_session_id = session_id
+                        # Stale event: already seen a higher seq for this session.
+                        # Return 204 so retries are idempotent and DiveFlow doesn't log errors.
+                        if seq <= _overlay_last_seq:
+                            return self.reply(204, b"", "text/plain")
+                        _overlay_last_seq = seq
+                    # -------------------------------------------------------
                     global dive_info
                     with dive_info_lock:
                         dive_info = data
