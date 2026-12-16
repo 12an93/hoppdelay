@@ -68,8 +68,11 @@ class HeightTests(unittest.TestCase):
         data = _ok({**BASE, "height": 7.5})
         self.assertAlmostEqual(data["height"], 7.5)
 
-    def test_height_zero_rejected(self):
-        _bad({**BASE, "height": 0.0})
+    def test_splash_height_zero(self):
+        self.assertEqual(_ok({**BASE, "height": 0})["height"], 0)
+
+    def test_height_bool_rejected(self):
+        _bad({**BASE, "height": True})
 
     def test_height_negative_rejected(self):
         _bad({**BASE, "height": -1.0})
