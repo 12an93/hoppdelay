@@ -190,7 +190,7 @@ def apply_overlay(body: dict, *, token: str, configured_token: str) -> tuple[dic
         if not isinstance(club, str) or len(club) > 100:
             return None, "invalid club"
     if height is not None:
-        if not isinstance(height, (int, float)) or not (0 < height <= 30):
+        if isinstance(height, bool) or not isinstance(height, (int, float)) or not (0 <= height <= 30):
             return None, "invalid height"
     if judge_scores is not None:
         if not isinstance(judge_scores, list) or len(judge_scores) != 3:

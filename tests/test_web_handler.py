@@ -33,7 +33,9 @@ Run with:
 import ast
 import http.server
 import json
+import os
 import pathlib
+import subprocess
 import threading
 import unittest
 import urllib.error
@@ -99,6 +101,7 @@ def _make_web_ns(token: str) -> dict:
         "dive_info": None,
         "dive_info_lock": threading.Lock(),
         "_overlay_write_lock": threading.Lock(),
+        "_overlay_last_seq": 0, "_overlay_session_id": "", "_overlay_prev_session_ids": set(),
         "status": {},
     }
 
@@ -497,6 +500,38 @@ class WebStatusRebindRaceTests(_WebTestCase):
         # dive_info dict should be present (cleared, not absent)
         self.assertIsNotNone(di)
         self.assertIsNone(di.get("diver"))
+
+
+@unittest.skipUnless(os.environ.get("DIVEFLOW_DIR"), "set DIVEFLOW_DIR to the DiveFlow sender checkout")
+class DiveFlowSenderTests(_WebTestCase):
+    def test_splash_pending_scored_clear(self):
+        script = """
+        const assert = require('node:assert/strict');
+        const sender = require('./src/hoppdelay-overlay');
+        const [url, token] = process.argv.slice(1);
+        sender.configure({url, token, timeout: 2000});
+        async function send(dive, rank) {
+            await sender.push(sender.buildPayload(dive, rank));
+            const response = await fetch(new URL('/api/state', url));
+            return (await response.json()).dive_info;
+        }
+        (async () => {
+            const dive = {name: 'Åsa', dd: 3.2, height: 0};
+            const pending = await send(dive, null);
+            assert.equal(pending.diver, dive.name);
+            assert.equal(pending.height, 0);
+            assert.equal(pending.score, null);
+            const scored = await send({...dive, points: 57.6, judge_scores: [5, 6, 7]}, 1);
+            assert.equal(scored.score, 57.6);
+            assert.equal(scored.rank, 1);
+            assert.deepEqual(scored.judge_scores, [5, 6, 7]);
+            const cleared = await send(null, null);
+            assert.equal(cleared.diver, null);
+            assert.equal(cleared.score, null);
+        })().catch(error => { console.error(error); process.exitCode = 1; });
+        """
+        subprocess.run(["node", "-e", script, self._overlay_url, _TEST_TOKEN],
+                       cwd=os.environ["DIVEFLOW_DIR"], check=True, timeout=12)
 
 
 if __name__ == "__main__":
