@@ -1,0 +1,17 @@
+# Python bytecode
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# Common dev artifacts
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
